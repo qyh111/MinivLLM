@@ -3,6 +3,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 import time
 
+from myvllm.utils.compile import maybe_compile
+
 class SiluAndMul(nn.Module):
     """
     A custom activation layer that applies the SiLU (Sigmoid Linear Unit) activation
@@ -12,7 +14,7 @@ class SiluAndMul(nn.Module):
     def __init__(self):
         super().__init__()
 
-    @torch.compile
+    @maybe_compile
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x, y = x.chunk(2, -1)
         return F.silu(x) * y

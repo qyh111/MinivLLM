@@ -1,6 +1,8 @@
 import torch.nn as nn
 import torch 
 
+from myvllm.utils.compile import maybe_compile
+
 def apply_rotary_pos_emb(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     # Handle both 3D varlen (total_tokens, num_heads, head_dim) and 4D batched (B, seq_len, num_heads, head_dim)
     if x.dim() == 3:
@@ -97,7 +99,7 @@ class RotaryEmbedding(nn.Module):
         cos_sin_cache = torch.cat([cos, sin], dim=-1)
         self.register_buffer("cos_sin_cache", cos_sin_cache)
 
-    @torch.compile
+    @maybe_compile
     # tell the position index of the token
     # apply rotary embedding to query and key
     def forward(self, positions, query, key):

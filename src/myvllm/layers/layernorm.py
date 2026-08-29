@@ -1,5 +1,7 @@
 import torch
-import time 
+import time
+
+from myvllm.utils.compile import maybe_compile 
 
 class LayerNorm(torch.nn.Module):
     def __init__(self, gamma: torch.Tensor, eps: float = 1e-5):
@@ -13,7 +15,7 @@ class LayerNorm(torch.nn.Module):
         """Backward compatibility: gamma alias for weight"""
         return self.weight
 
-    @torch.compile
+    @maybe_compile
     def rms_forward(self, x: torch.Tensor) -> torch.Tensor:
         # RMSNorm(x) = (x / sqrt(mean(x²) + ε)) ⊙ γ
 

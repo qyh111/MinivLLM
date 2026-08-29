@@ -1,6 +1,7 @@
+import os
 import triton 
 import triton.language as tl
-from myvllm.utils import get_context
+from myvllm.utils import get_context, is_npu
 import torch
 import torch.nn as nn
 
@@ -209,6 +210,82 @@ def flash_attention_varlen_kernel(
     tl.store(o_ptrs, acc.to(O.dtype.element_ty), mask=mask_m[:, None])
 
 
+def _flash_attention_prefill_torch(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    scale: float,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+) -> torch.Tensor:
+    """Torch reference implementation used on NPU.
+
+    triton_ascend miscompiles flash_attention_varlen_kernel when a sequence's
+    length is not an exact multiple of BLOCK_M: the masked lanes of a partial
+    block write out of bounds asynchronously and corrupt unrelated device
+    memory (observed as garbage position indices in the engine). CUDA keeps
+    the triton kernel; only the NPU path uses this reference.
+    """
+    cu = cu_seqlens.cpu().tolist()
+    output = torch.empty_like(q)
+    for i in range(len(cu) - 1):
+        s, e = cu[i], cu[i + 1]
+        for h in range(num_heads):
+            kvh = h // (num_heads // num_kv_heads)
+            scores = (q[s:e, h] @ k[s:e, kvh].T) * scale
+            scores = scores.masked_fill(
+                torch.triu(torch.ones_like(scores), 1).bool(), float("-inf"))
+            probs = torch.softmax(scores, dim=-1)
+            output[s:e, h] = probs @ v[s:e, kvh]
+    return output
+
+
+def _pad_varlen_to_blocks(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    block_m: int,
+):
+    """Pad every sequence to a multiple of BLOCK_M (host side, NPU path).
+
+    triton_ascend miscompiles the masked lanes of a partial block (sequence
+    length not a multiple of BLOCK_M): they write out of bounds asynchronously
+    and corrupt unrelated device memory. Padding sequences so every block is
+    full keeps the triton kernel working on NPU; CUDA still runs the original
+    unpadded kernel. The padded rows are causally masked out for real query
+    rows, so results are byte-identical to the unpadded computation.
+
+    Returns (q, k, v, cu_seqlens, real_idx) where real_idx lists the padded
+    row indices that hold the original (unpadded) tokens, so the caller can
+    gather them back into the original varlen order.
+    """
+    cu = cu_seqlens.cpu().tolist()
+    seqlens = [cu[i + 1] - cu[i] for i in range(len(cu) - 1)]
+    padded = [((l + block_m - 1) // block_m) * block_m for l in seqlens]
+    if padded == seqlens:
+        return q, k, v, cu_seqlens, None
+    new_cu = [0]
+    for p in padded:
+        new_cu.append(new_cu[-1] + p)
+    q_pad = torch.zeros(new_cu[-1], *q.shape[1:], dtype=q.dtype, device=q.device)
+    k_pad = torch.zeros(new_cu[-1], *k.shape[1:], dtype=k.dtype, device=k.device)
+    v_pad = torch.zeros(new_cu[-1], *v.shape[1:], dtype=v.dtype, device=v.device)
+    real_idx = []
+    off_old, off_new = 0, 0
+    for l, p in zip(seqlens, padded):
+        q_pad[off_new:off_new + l] = q[off_old:off_old + l]
+        k_pad[off_new:off_new + l] = k[off_old:off_old + l]
+        v_pad[off_new:off_new + l] = v[off_old:off_old + l]
+        real_idx.extend(range(off_new, off_new + l))
+        off_old += l
+        off_new += p
+    cu_pad = torch.tensor(new_cu, dtype=torch.int32, device=cu_seqlens.device)
+    return q_pad, k_pad, v_pad, cu_pad, real_idx
+
+
 def flash_attention_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -232,6 +309,25 @@ def flash_attention_prefill(
     Returns:
         output: (total_tokens, num_heads, head_dim)
     """
+    if head_dim <= 64:
+        BLOCK_M = 64
+        BLOCK_N = 64
+    elif head_dim <= 128:
+        BLOCK_M = 32
+        BLOCK_N = 32
+    else:
+        BLOCK_M = 16
+        BLOCK_N = 16
+
+    # NPU keeps the triton kernel but only with fully-aligned (padded) blocks;
+    # MYVLLM_FLASH_TORCH_FALLBACK=1 forces the torch reference instead.
+    real_idx = None
+    if is_npu():
+        if os.environ.get("MYVLLM_FLASH_TORCH_FALLBACK"):
+            return _flash_attention_prefill_torch(q, k, v, cu_seqlens, scale,
+                                                  num_heads, num_kv_heads, head_dim)
+        q, k, v, cu_seqlens, real_idx = _pad_varlen_to_blocks(q, k, v, cu_seqlens, BLOCK_M)
+
     # Make tensors contiguous
     q = q.contiguous()
     k = k.contiguous()
@@ -245,16 +341,6 @@ def flash_attention_prefill(
     # + BLOCK_M * head_dim * 4 (for Q)
     # + BLOCK_N * head_dim * 4 (for K, V)
     # Want to keep total < 48KB for most GPUs
-    
-    if head_dim <= 64:
-        BLOCK_M = 64
-        BLOCK_N = 64
-    elif head_dim <= 128:
-        BLOCK_M = 32
-        BLOCK_N = 32
-    else:
-        BLOCK_M = 16
-        BLOCK_N = 16
     
     # Number of sequences
     num_seqs = cu_seqlens.shape[0] - 1
@@ -277,6 +363,10 @@ def flash_attention_prefill(
         BLOCK_N=BLOCK_N,
     )
     
+    if real_idx is not None:
+        # gather the original (unpadded) rows back into varlen order
+        idx = torch.tensor(real_idx, dtype=torch.long, device=output.device)
+        return output[idx]
     return output
 
 
