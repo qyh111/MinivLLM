@@ -9,6 +9,8 @@ from transformers import AutoTokenizer,AutoModelForCausalLM
 # ===== minivllm =====
 from myvllm.engine.llm_engine import LLMEngine as MiniLLM
 from myvllm.sampling_parameters import SamplingParams as MiniSamplingParams
+from myvllm.utils import device_str, empty_cache, is_available, synchronize
+device = device_str() if is_available() else "cpu"
 
 # ===== vllm =====
 from vllm import LLM as VLLM
@@ -53,11 +55,43 @@ PROMPTS = [
 
 WARMUP_STEPS = 2
 OUTPUT_TOKENS = 256  # ouput token num
-device = "cuda" if torch.cuda.is_available() else "cpu"
-
 def cuda_sync():
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+    synchronize()
+
+
+def release_memory():
+    """Free the previous engine's device memory before starting the next one.
+
+    Each engine (minivllm / vLLM / transformers) allocates most of the card;
+    without a release in between, the next engine fails the free-memory check.
+    """
+    import gc
+    gc.collect()
+    cuda_sync()
+    empty_cache()
+
+
+def destroy_engine(llm):
+    """Tear down an engine so its device memory is actually released.
+
+    LLMEngine registers an atexit bound-method, which keeps the object -- and
+    its multi-GiB KV cache -- alive after the benchmark function returns; the
+    next engine then fails its free-memory check. Shut it down, unregister the
+    atexit hook and drop the reference for real.
+    """
+    import atexit
+    for name in ("exit", "shutdown"):
+        fn = getattr(llm, name, None)
+        if fn is not None and callable(fn):
+            try:
+                fn()
+            except Exception as e:
+                print(f"  (engine {name} error: {e})")
+    try:
+        atexit.unregister(llm.exit if hasattr(llm, "exit") else None)
+    except (ValueError, TypeError):
+        pass
+    release_memory()
 
 
 def run_minivllm(tokenizer):
@@ -89,12 +123,13 @@ def run_minivllm(tokenizer):
 
     total_tokens = sum(len(x) for x in outputs["token_ids"])
     latency = end - start
-
-    return {
+    result = {
         "latency": latency,
         "tokens": total_tokens,
         "tps": total_tokens / latency,
     }
+    destroy_engine(llm)
+    return result
 
 
 def run_vllm(tokenizer):
@@ -134,12 +169,13 @@ def run_vllm(tokenizer):
 
     total_tokens = sum(len(o.outputs[0].token_ids) for o in outputs)
     latency = end - start
-
-    return {
+    result = {
         "latency": latency,
         "tokens": total_tokens,
         "tps": total_tokens / latency,
     }
+    destroy_engine(llm)
+    return result
 
 
 def run_transformers_test(tokenizer):
@@ -164,12 +200,14 @@ def run_transformers_test(tokenizer):
     latency = end - start
 
     tps = total_tokens / latency
-
-    return {
+    result = {
         "latency": latency,
         "tokens": total_tokens,
         "tps": tps,
     }
+    del model
+    release_memory()
+    return result
 
 
 def main():

@@ -17,6 +17,8 @@ import torch
 import triton
 import triton.language as tl
 
+from myvllm.utils import device_str, get_device_module, synchronize
+
 
 # =============================================================================
 # Triton (old): scalar per-token loop inside each chunk
@@ -398,7 +400,8 @@ IMPLS = {
 # Test data, reference, timing
 # =============================================================================
 
-def setup_test_data(batch_size, seq_len, num_heads, num_kv_heads, head_dim, block_size, device='cuda'):
+def setup_test_data(batch_size, seq_len, num_heads, num_kv_heads, head_dim, block_size, device=None):
+    device = device if device is not None else device_str()
     """Setup test data for benchmarking"""
     # Query: (batch_size, num_heads, head_dim)
     q = torch.randn(batch_size, num_heads, head_dim, device=device, dtype=torch.float16)
@@ -449,14 +452,14 @@ def reference_output(q, k_cache, v_cache, block_tables, context_lens,
 def time_ms(fn, warmup, iters):
     for _ in range(warmup):
         fn()
-    torch.cuda.synchronize()
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
+    synchronize()
+    start = get_device_module().Event(enable_timing=True)
+    end = get_device_module().Event(enable_timing=True)
     start.record()
     for _ in range(iters):
         fn()
     end.record()
-    torch.cuda.synchronize()
+    synchronize()
     return start.elapsed_time(end) / iters
 
 

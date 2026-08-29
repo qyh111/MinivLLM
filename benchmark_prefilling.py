@@ -3,6 +3,8 @@ import time
 import triton 
 import triton.language as tl
 
+from myvllm.utils import device_str, synchronize
+
 # ============================================================================
 # 1. PyTorch Standard (O(N²) memory)
 # ============================================================================
@@ -319,11 +321,11 @@ def find_crossover_point():
             for _ in range(10):
                 _ = naive_triton_attention(q, k, v, cu_seqlens, scale, num_heads, num_kv_heads, head_dim, seq_len)
             
-            torch.cuda.synchronize()
+            synchronize()
             start = time.perf_counter()
             for _ in range(50):
                 _ = naive_triton_attention(q, k, v, cu_seqlens, scale, num_heads, num_kv_heads, head_dim, seq_len)
-            torch.cuda.synchronize()
+            synchronize()
             naive_time = (time.perf_counter() - start) / 50
         else:
             naive_time = None
@@ -332,11 +334,11 @@ def find_crossover_point():
         for _ in range(10):
             _ = flash_attention(q, k, v, cu_seqlens, scale, num_heads, num_kv_heads, head_dim)
         
-        torch.cuda.synchronize()
+        synchronize()
         start = time.perf_counter()
         for _ in range(50):
             _ = flash_attention(q, k, v, cu_seqlens, scale, num_heads, num_kv_heads, head_dim)
-        torch.cuda.synchronize()
+        synchronize()
         flash_time = (time.perf_counter() - start) / 50
         
         if naive_time:
@@ -410,7 +412,7 @@ def analyze_kernel_launches():
 
 def setup_data(num_seqs, seq_len, num_heads, num_kv_heads, head_dim):
     total_tokens = num_seqs * seq_len
-    device = 'cuda'
+    device = device_str()
     
     q = torch.randn(total_tokens, num_heads, head_dim, device=device, dtype=torch.float16)
     k = torch.randn(total_tokens, num_kv_heads, head_dim, device=device, dtype=torch.float16)
@@ -440,11 +442,11 @@ def benchmark(num_seqs, seq_len, num_heads=32, num_kv_heads=8, head_dim=128, num
     for _ in range(5):
         _ = pytorch_standard_attention(q, k, v, cu_seqlens, scale, num_heads, num_kv_heads, head_dim)
     
-    torch.cuda.synchronize()
+    synchronize()
     start = time.perf_counter()
     for _ in range(num_iter):
         outputs['pytorch'] = pytorch_standard_attention(q, k, v, cu_seqlens, scale, num_heads, num_kv_heads, head_dim)
-    torch.cuda.synchronize()
+    synchronize()
     t = (time.perf_counter() - start) / num_iter
     results['PyTorch (O(N²))'] = t
     print(f"      {t*1000:.3f} ms")
@@ -456,11 +458,11 @@ def benchmark(num_seqs, seq_len, num_heads=32, num_kv_heads=8, head_dim=128, num
         for _ in range(5):
             _ = naive_triton_attention(q, k, v, cu_seqlens, scale, num_heads, num_kv_heads, head_dim, seq_len)
         
-        torch.cuda.synchronize()
+        synchronize()
         start = time.perf_counter()
         for _ in range(num_iter):
             outputs['naive'] = naive_triton_attention(q, k, v, cu_seqlens, scale, num_heads, num_kv_heads, head_dim, seq_len)
-        torch.cuda.synchronize()
+        synchronize()
         t = (time.perf_counter() - start) / num_iter
         results['Naive Triton (O(N²))'] = t
         print(f"      {t*1000:.3f} ms")
@@ -472,11 +474,11 @@ def benchmark(num_seqs, seq_len, num_heads=32, num_kv_heads=8, head_dim=128, num
     for _ in range(5):
         _ = flash_attention(q, k, v, cu_seqlens, scale, num_heads, num_kv_heads, head_dim)
     
-    torch.cuda.synchronize()
+    synchronize()
     start = time.perf_counter()
     for _ in range(num_iter):
         outputs['flash'] = flash_attention(q, k, v, cu_seqlens, scale, num_heads, num_kv_heads, head_dim)
-    torch.cuda.synchronize()
+    synchronize()
     t = (time.perf_counter() - start) / num_iter
     results['Flash Attention (O(N))'] = t
     print(f"      {t*1000:.3f} ms")
