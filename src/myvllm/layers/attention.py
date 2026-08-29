@@ -210,7 +210,7 @@ def flash_attention_varlen_kernel(
     tl.store(o_ptrs, acc.to(O.dtype.element_ty), mask=mask_m[:, None])
 
 
-def _flash_attention_prefill_torch(
+def _dense_attention_torch_ref(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -220,13 +220,22 @@ def _flash_attention_prefill_torch(
     num_kv_heads: int,
     head_dim: int,
 ) -> torch.Tensor:
-    """Torch reference implementation used on NPU.
+    """Dense (O(N²) memory) torch reference for the attention function.
 
-    triton_ascend miscompiles flash_attention_varlen_kernel when a sequence's
-    length is not an exact multiple of BLOCK_M: the masked lanes of a partial
-    block write out of bounds asynchronously and corrupt unrelated device
-    memory (observed as garbage position indices in the engine). CUDA keeps
-    the triton kernel; only the NPU path uses this reference.
+    NOTE: this is NOT flash attention. It materialises the full (L, L) score
+    matrix per sequence and applies softmax in one step. It exists for two
+    reasons:
+
+    1. Correctness baseline: flash attention must produce the same results as
+       this textbook computation (the kernel smoke tests compare against it).
+    2. Debug fallback on NPU: historically the only way to run the prefill
+       path when the triton kernel misbehaved; still selectable via
+       MYVLLM_FLASH_TORCH_FALLBACK=1.
+
+    The engine's default NPU path is the padded triton kernel
+    (flash_attention_varlen_kernel ran on BLOCK_M-aligned sequences), not this
+    function. O(N²) memory is acceptable here because the engine caps sequence
+    lengths at max_model_length (128 in the demo config).
     """
     cu = cu_seqlens.cpu().tolist()
     output = torch.empty_like(q)
@@ -324,8 +333,8 @@ def flash_attention_prefill(
     real_idx = None
     if is_npu():
         if os.environ.get("MYVLLM_FLASH_TORCH_FALLBACK"):
-            return _flash_attention_prefill_torch(q, k, v, cu_seqlens, scale,
-                                                  num_heads, num_kv_heads, head_dim)
+            return _dense_attention_torch_ref(q, k, v, cu_seqlens, scale,
+                                              num_heads, num_kv_heads, head_dim)
         q, k, v, cu_seqlens, real_idx = _pad_varlen_to_blocks(q, k, v, cu_seqlens, BLOCK_M)
 
     # Make tensors contiguous
