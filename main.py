@@ -40,10 +40,28 @@ config = {
     'eos': 151645,  # Fixed: should match tokenizer.eos_token_id
 }
 
+def resolve_model_dir(cache_root: str) -> str:
+    """Local directory that actually contains the model files.
+
+    transformers >= 5 treats ``cache_dir`` as a plain directory and no longer
+    resolves the HF hub cache layout, so when the weights were downloaded with
+    ``snapshot_download(cache_dir=...)`` we point ``from_pretrained`` at the
+    snapshot dir directly, letting the demo run fully offline. Falls back to
+    the given root and to a hub download when neither exists.
+    """
+    hub = Path(cache_root)
+    if hub.is_dir():
+        snapshots = sorted(hub.glob("models--*/snapshots/*"))
+        if snapshots:
+            return str(snapshots[0])
+    return cache_root
+
+
 def main():
     path = os.path.expanduser("~/huggingface/Qwen3-0.6B/")
     model_name = config.get('model_name_or_path', 'Qwen/Qwen3-0.6B')
-    tokenizer = AutoTokenizer.from_pretrained(model_name, cache_dir=path)
+    local_model_dir = resolve_model_dir(path)
+    tokenizer = AutoTokenizer.from_pretrained(local_model_dir)
     llm = LLM(config=config)
     
     # max_tokens is the max number of generated tokens
